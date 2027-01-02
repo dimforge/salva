@@ -9,6 +9,7 @@ use na::RealField;
 pub struct ViscosityKernel;
 
 impl Kernel for ViscosityKernel {
+    #[inline]
     fn scalar_apply(r: Real, h: Real) -> Real {
         assert!(r >= na::zero::<Real>());
 
@@ -29,6 +30,7 @@ impl Kernel for ViscosityKernel {
         }
     }
 
+    #[inline]
     fn scalar_apply_diff(r: Real, h: Real) -> Real {
         assert!(r >= na::zero::<Real>());
 

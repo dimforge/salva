@@ -94,12 +94,17 @@ impl<KernelDensity: Kernel, KernelGradient: Kernel>
             self.stress.resize(nparticles, SpatialVector::zeros());
             geometry::compute_self_contacts(kernel_radius, fluid, &mut self.contacts0);
 
+            let inv_h = na::one::<Real>() / kernel_radius;
             for contacts in self.contacts0.contacts_mut() {
                 for c in contacts.get_mut().unwrap() {
                     let p1 = &self.positions0[c.i];
                     let p2 = &self.positions0[c.j];
-                    c.weight = KernelDensity::points_apply(p1, p2, kernel_radius);
-                    c.gradient = KernelGradient::points_apply_diff1(p1, p2, kernel_radius);
+                    let (weight, gradient) = crate::solver::helper::eval_contact_kernel::<
+                        KernelDensity,
+                        KernelGradient,
+                    >(p1, p2, kernel_radius, inv_h);
+                    c.weight = weight;
+                    c.gradient = gradient;
 
                     self.volumes0[c.i] += fluid.particle_mass(c.j) * c.weight;
                     self.volumes0[c.j] += fluid.particle_mass(c.i) * c.weight;

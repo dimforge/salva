@@ -173,7 +173,7 @@ pub fn compute_contacts(
         contacts
             .contacts
             .iter_mut()
-            .for_each(|c| c.write().unwrap().clear());
+            .for_each(|c| c.get_mut().unwrap().clear());
         contacts
             .contacts
             .resize_with(fluid.num_particles(), || RwLock::new(Vec::new()))
@@ -183,7 +183,7 @@ pub fn compute_contacts(
         contacts
             .contacts
             .iter_mut()
-            .for_each(|c| c.write().unwrap().clear());
+            .for_each(|c| c.get_mut().unwrap().clear());
         contacts
             .contacts
             .resize_with(fluid.num_particles(), || RwLock::new(Vec::new()))
@@ -193,17 +193,17 @@ pub fn compute_contacts(
         contacts
             .contacts
             .iter_mut()
-            .for_each(|c| c.write().unwrap().clear());
+            .for_each(|c| c.get_mut().unwrap().clear());
         contacts
             .contacts
             .resize_with(boundary.num_particles(), || RwLock::new(Vec::new()))
     }
 
+    // Half-space neighbor offsets excluding (0, 0[, 0]), which is handled directly without a hash lookup.
     #[cfg(feature = "dim2")]
-    let neighbours: [(i64, i64); 5] = [(0, 0), (0, 1), (1, -1), (1, 0), (1, 1)];
+    let neighbor_offsets: [(i64, i64); 4] = [(0, 1), (1, -1), (1, 0), (1, 1)];
     #[cfg(feature = "dim3")]
-    let neighbours: [(i64, i64, i64); 14] = [
-        (0, 0, 0),
+    let neighbor_offsets: [(i64, i64, i64); 13] = [
         (0, 0, 1),
         (0, 1, -1),
         (0, 1, 0),
@@ -219,118 +219,174 @@ pub fn compute_contacts(
         (1, 1, 1),
     ];
 
-    par_iter!(grid.inner_table()).for_each(|(curr_cell, curr_particles)| {
-        for &val in neighbours.iter() {
-            #[cfg(feature = "dim2")]
-            let neighbor_cell = {
-                let (i, j) = val;
-                curr_cell + Vector::new(i, j)
-            };
-            #[cfg(feature = "dim3")]
-            let neighbor_cell = {
-                let (i, j, k) = val;
-                curr_cell + Vector::new(i, j, k)
-            };
-            if let Some(neighbor_particles) = grid.cell(&neighbor_cell) {
-                compute_contacts_for_pair_of_cells(
-                    h,
+    let h2 = h * h;
+
+    #[cfg(not(feature = "parallel"))]
+    {
+        for (curr_cell, curr_particles) in grid.inner_table() {
+            compute_contacts_for_pair_of_cells_seq::<true>(
+                h2,
+                fluids,
+                boundaries,
+                fluid_fluid_contacts,
+                fluid_boundary_contacts,
+                boundary_boundary_contacts,
+                curr_particles,
+                curr_particles,
+            );
+
+            for &val in neighbor_offsets.iter() {
+                #[cfg(feature = "dim2")]
+                let neighbor_cell = {
+                    let (i, j) = val;
+                    curr_cell + Vector::new(i, j)
+                };
+                #[cfg(feature = "dim3")]
+                let neighbor_cell = {
+                    let (i, j, k) = val;
+                    curr_cell + Vector::new(i, j, k)
+                };
+                if let Some(neighbor_particles) = grid.cell(&neighbor_cell) {
+                    compute_contacts_for_pair_of_cells_seq::<false>(
+                        h2,
+                        fluids,
+                        boundaries,
+                        fluid_fluid_contacts,
+                        fluid_boundary_contacts,
+                        boundary_boundary_contacts,
+                        curr_particles,
+                        neighbor_particles,
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    {
+        grid.inner_table().par_iter().for_each_init(
+            Vec::new,
+            |local_buf, (curr_cell, curr_particles)| {
+                compute_contacts_for_pair_of_cells_par::<true>(
+                    h2,
                     fluids,
                     boundaries,
                     fluid_fluid_contacts,
                     fluid_boundary_contacts,
                     boundary_boundary_contacts,
-                    curr_cell,
                     curr_particles,
-                    &neighbor_cell,
-                    neighbor_particles,
+                    curr_particles,
+                    local_buf,
                 );
-            }
-        }
-    });
+
+                for &val in neighbor_offsets.iter() {
+                    #[cfg(feature = "dim2")]
+                    let neighbor_cell = {
+                        let (i, j) = val;
+                        curr_cell + Vector::new(i, j)
+                    };
+                    #[cfg(feature = "dim3")]
+                    let neighbor_cell = {
+                        let (i, j, k) = val;
+                        curr_cell + Vector::new(i, j, k)
+                    };
+                    if let Some(neighbor_particles) = grid.cell(&neighbor_cell) {
+                        compute_contacts_for_pair_of_cells_par::<false>(
+                            h2,
+                            fluids,
+                            boundaries,
+                            fluid_fluid_contacts,
+                            fluid_boundary_contacts,
+                            boundary_boundary_contacts,
+                            curr_particles,
+                            neighbor_particles,
+                            local_buf,
+                        );
+                    }
+                }
+            },
+        );
+    }
 
     counters.cd.neighborhood_search_time.pause();
 }
 
-fn compute_contacts_for_pair_of_cells(
-    h: Real,
+#[cfg(not(feature = "parallel"))]
+fn compute_contacts_for_pair_of_cells_seq<const SAME_CELL: bool>(
+    h2: Real,
     fluids: &[Fluid],
     boundaries: &[Boundary],
-    fluid_fluid_contacts: &[ParticlesContacts],
-    fluid_boundary_contacts: &[ParticlesContacts],
-    boundary_boundary_contacts: &[ParticlesContacts],
-    curr_cell: &Vector<i64>,
+    fluid_fluid_contacts: &mut [ParticlesContacts],
+    fluid_boundary_contacts: &mut [ParticlesContacts],
+    boundary_boundary_contacts: &mut [ParticlesContacts],
     curr_particles: &[HGridEntry],
-    neighbor_cell: &Vector<i64>,
     neighbor_particles: &[HGridEntry],
 ) {
-    for entry in curr_particles {
+    let zero_w = na::zero::<Real>();
+    let zero_g = Vector::zeros();
+
+    for &entry in curr_particles {
         match entry {
             HGridEntry::BoundaryParticle(boundary_i, particle_i) => {
-                for entry in neighbor_particles {
-                    // NOTE: we are not interested by boundary-fluid contacts.
-                    // Those will already be detected as fluid-boundary contacts instead.
-                    match entry {
+                let bi = &boundaries[boundary_i];
+                let pi = bi.positions[particle_i];
+                let groups_i = bi.interaction_groups;
+
+                for &entry_j in neighbor_particles {
+                    match entry_j {
                         HGridEntry::BoundaryParticle(boundary_j, particle_j) => {
-                            let bi = &boundaries[*boundary_i];
-                            let bj = &boundaries[*boundary_j];
-                            if *boundary_i != *boundary_j
-                                && !bi.interaction_groups.test(bj.interaction_groups)
-                            {
+                            let bj = &boundaries[boundary_j];
+                            if boundary_i != boundary_j && !groups_i.test(bj.interaction_groups) {
                                 continue;
                             }
 
-                            let pi = &bi.positions[*particle_i];
-                            let pj = &bj.positions[*particle_j];
+                            let pj = bj.positions[particle_j];
 
-                            if (*pi - *pj).norm_squared() <= h * h {
+                            if (pi - pj).norm_squared() <= h2 {
                                 let contact = Contact {
-                                    i_model: *boundary_i,
-                                    j_model: *boundary_j,
-                                    i: *particle_i,
-                                    j: *particle_j,
-                                    weight: na::zero::<Real>(),
-                                    gradient: Vector::zeros(),
+                                    i_model: boundary_i,
+                                    j_model: boundary_j,
+                                    i: particle_i,
+                                    j: particle_j,
+                                    weight: zero_w,
+                                    gradient: zero_g,
                                 };
 
-                                boundary_boundary_contacts[*boundary_i].contacts[*particle_i]
-                                    .write()
+                                boundary_boundary_contacts[boundary_i].contacts[particle_i]
+                                    .get_mut()
                                     .unwrap()
                                     .push(contact);
 
-                                if *curr_cell != *neighbor_cell {
-                                    boundary_boundary_contacts[*boundary_j].contacts[*particle_j]
-                                        .write()
+                                if !SAME_CELL {
+                                    boundary_boundary_contacts[boundary_j].contacts[particle_j]
+                                        .get_mut()
                                         .unwrap()
                                         .push(contact.flip());
                                 }
                             }
                         }
                         HGridEntry::FluidParticle(fluid_j, particle_j) => {
-                            if *curr_cell == *neighbor_cell {
-                                // This pair will already be handled by the case where particle_i is a
-                                // fluid particle.
+                            if SAME_CELL {
                                 continue;
                             }
-                            let bi = &boundaries[*boundary_i];
-                            let fj = &fluids[*fluid_j];
-                            if !bi.interaction_groups.test(fj.interaction_groups) {
+                            let fj = &fluids[fluid_j];
+                            if !groups_i.test(fj.interaction_groups) {
                                 continue;
                             }
-                            let pi = &boundaries[*boundary_i].positions[*particle_i];
-                            let pj = &fluids[*fluid_j].positions[*particle_j];
+                            let pj = fj.positions[particle_j];
 
-                            if (*pi - *pj).norm_squared() <= h * h {
+                            if (pi - pj).norm_squared() <= h2 {
                                 let contact = Contact {
-                                    i_model: *fluid_j,
-                                    j_model: *boundary_i,
-                                    i: *particle_j,
-                                    j: *particle_i,
-                                    weight: na::zero::<Real>(),
-                                    gradient: Vector::zeros(),
+                                    i_model: fluid_j,
+                                    j_model: boundary_i,
+                                    i: particle_j,
+                                    j: particle_i,
+                                    weight: zero_w,
+                                    gradient: zero_g,
                                 };
 
-                                fluid_boundary_contacts[*fluid_j].contacts[*particle_j]
-                                    .write()
+                                fluid_boundary_contacts[fluid_j].contacts[particle_j]
+                                    .get_mut()
                                     .unwrap()
                                     .push(contact);
                             }
@@ -339,60 +395,227 @@ fn compute_contacts_for_pair_of_cells(
                 }
             }
             HGridEntry::FluidParticle(fluid_i, particle_i) => {
-                for entry in neighbor_particles {
-                    let (fluid_j, particle_j, is_boundary_j) = entry.into_tuple();
-                    let pi = fluids[*fluid_i].positions[*particle_i];
-                    let pj = if is_boundary_j {
-                        let bj = &boundaries[fluid_j];
-                        if !fluids[*fluid_i]
-                            .interaction_groups
-                            .test(bj.interaction_groups)
-                        {
-                            continue;
-                        }
-                        boundaries[fluid_j].positions[particle_j]
-                    } else {
-                        if *fluid_i != fluid_j {
-                            let groups_i = &fluids[*fluid_i].interaction_groups;
-                            let groups_j = &fluids[fluid_j].interaction_groups;
+                let fi = &fluids[fluid_i];
+                let pi = fi.positions[particle_i];
+                let groups_i = fi.interaction_groups;
 
-                            if !groups_i.test(*groups_j) {
+                for &entry_j in neighbor_particles {
+                    match entry_j {
+                        HGridEntry::BoundaryParticle(boundary_j, particle_j) => {
+                            let bj = &boundaries[boundary_j];
+                            if !groups_i.test(bj.interaction_groups) {
                                 continue;
                             }
-                        }
-                        fluids[fluid_j].positions[particle_j]
-                    };
+                            let pj = bj.positions[particle_j];
 
-                    if (pi - pj).norm_squared() <= h * h {
-                        assert!((pj - pi).norm_squared() <= h * h);
-                        let contact = Contact {
-                            i_model: *fluid_i,
-                            j_model: fluid_j,
-                            i: *particle_i,
-                            j: particle_j,
-                            weight: na::zero::<Real>(),
-                            gradient: Vector::zeros(),
-                        };
+                            if (pi - pj).norm_squared() <= h2 {
+                                let contact = Contact {
+                                    i_model: fluid_i,
+                                    j_model: boundary_j,
+                                    i: particle_i,
+                                    j: particle_j,
+                                    weight: zero_w,
+                                    gradient: zero_g,
+                                };
 
-                        if is_boundary_j {
-                            fluid_boundary_contacts[*fluid_i].contacts[*particle_i]
-                                .write()
-                                .unwrap()
-                                .push(contact);
-                        } else {
-                            fluid_fluid_contacts[*fluid_i].contacts[*particle_i]
-                                .write()
-                                .unwrap()
-                                .push(contact);
-
-                            if *curr_cell != *neighbor_cell {
-                                fluid_fluid_contacts[fluid_j].contacts[particle_j]
-                                    .write()
+                                fluid_boundary_contacts[fluid_i].contacts[particle_i]
+                                    .get_mut()
                                     .unwrap()
-                                    .push(contact.flip());
+                                    .push(contact);
+                            }
+                        }
+                        HGridEntry::FluidParticle(fluid_j, particle_j) => {
+                            let fj = &fluids[fluid_j];
+                            if fluid_i != fluid_j && !groups_i.test(fj.interaction_groups) {
+                                continue;
+                            }
+                            let pj = fj.positions[particle_j];
+
+                            if (pi - pj).norm_squared() <= h2 {
+                                let contact = Contact {
+                                    i_model: fluid_i,
+                                    j_model: fluid_j,
+                                    i: particle_i,
+                                    j: particle_j,
+                                    weight: zero_w,
+                                    gradient: zero_g,
+                                };
+
+                                fluid_fluid_contacts[fluid_i].contacts[particle_i]
+                                    .get_mut()
+                                    .unwrap()
+                                    .push(contact);
+
+                                if !SAME_CELL {
+                                    fluid_fluid_contacts[fluid_j].contacts[particle_j]
+                                        .get_mut()
+                                        .unwrap()
+                                        .push(contact.flip());
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn compute_contacts_for_pair_of_cells_par<const SAME_CELL: bool>(
+    h2: Real,
+    fluids: &[Fluid],
+    boundaries: &[Boundary],
+    fluid_fluid_contacts: &[ParticlesContacts],
+    fluid_boundary_contacts: &[ParticlesContacts],
+    boundary_boundary_contacts: &[ParticlesContacts],
+    curr_particles: &[HGridEntry],
+    neighbor_particles: &[HGridEntry],
+    local_buf: &mut Vec<Contact>,
+) {
+    let zero_w = na::zero::<Real>();
+    let zero_g = Vector::zeros();
+
+    for &entry in curr_particles {
+        match entry {
+            HGridEntry::BoundaryParticle(boundary_i, particle_i) => {
+                let bi = &boundaries[boundary_i];
+                let pi = bi.positions[particle_i];
+                let groups_i = bi.interaction_groups;
+                local_buf.clear();
+
+                for &entry_j in neighbor_particles {
+                    match entry_j {
+                        HGridEntry::BoundaryParticle(boundary_j, particle_j) => {
+                            let bj = &boundaries[boundary_j];
+                            if boundary_i != boundary_j && !groups_i.test(bj.interaction_groups) {
+                                continue;
+                            }
+
+                            let pj = bj.positions[particle_j];
+
+                            if (pi - pj).norm_squared() <= h2 {
+                                let contact = Contact {
+                                    i_model: boundary_i,
+                                    j_model: boundary_j,
+                                    i: particle_i,
+                                    j: particle_j,
+                                    weight: zero_w,
+                                    gradient: zero_g,
+                                };
+
+                                local_buf.push(contact);
+
+                                if !SAME_CELL {
+                                    boundary_boundary_contacts[boundary_j].contacts[particle_j]
+                                        .write()
+                                        .unwrap()
+                                        .push(contact.flip());
+                                }
+                            }
+                        }
+                        HGridEntry::FluidParticle(fluid_j, particle_j) => {
+                            if SAME_CELL {
+                                continue;
+                            }
+                            let fj = &fluids[fluid_j];
+                            if !groups_i.test(fj.interaction_groups) {
+                                continue;
+                            }
+                            let pj = fj.positions[particle_j];
+
+                            if (pi - pj).norm_squared() <= h2 {
+                                let contact = Contact {
+                                    i_model: fluid_j,
+                                    j_model: boundary_i,
+                                    i: particle_j,
+                                    j: particle_i,
+                                    weight: zero_w,
+                                    gradient: zero_g,
+                                };
+
+                                fluid_boundary_contacts[fluid_j].contacts[particle_j]
+                                    .write()
+                                    .unwrap()
+                                    .push(contact);
+                            }
+                        }
+                    }
+                }
+
+                if !local_buf.is_empty() {
+                    boundary_boundary_contacts[boundary_i].contacts[particle_i]
+                        .write()
+                        .unwrap()
+                        .extend_from_slice(local_buf);
+                }
+            }
+            HGridEntry::FluidParticle(fluid_i, particle_i) => {
+                let fi = &fluids[fluid_i];
+                let pi = fi.positions[particle_i];
+                let groups_i = fi.interaction_groups;
+                local_buf.clear();
+
+                for &entry_j in neighbor_particles {
+                    match entry_j {
+                        HGridEntry::BoundaryParticle(boundary_j, particle_j) => {
+                            let bj = &boundaries[boundary_j];
+                            if !groups_i.test(bj.interaction_groups) {
+                                continue;
+                            }
+                            let pj = bj.positions[particle_j];
+
+                            if (pi - pj).norm_squared() <= h2 {
+                                let contact = Contact {
+                                    i_model: fluid_i,
+                                    j_model: boundary_j,
+                                    i: particle_i,
+                                    j: particle_j,
+                                    weight: zero_w,
+                                    gradient: zero_g,
+                                };
+
+                                fluid_boundary_contacts[fluid_i].contacts[particle_i]
+                                    .write()
+                                    .unwrap()
+                                    .push(contact);
+                            }
+                        }
+                        HGridEntry::FluidParticle(fluid_j, particle_j) => {
+                            let fj = &fluids[fluid_j];
+                            if fluid_i != fluid_j && !groups_i.test(fj.interaction_groups) {
+                                continue;
+                            }
+                            let pj = fj.positions[particle_j];
+
+                            if (pi - pj).norm_squared() <= h2 {
+                                let contact = Contact {
+                                    i_model: fluid_i,
+                                    j_model: fluid_j,
+                                    i: particle_i,
+                                    j: particle_j,
+                                    weight: zero_w,
+                                    gradient: zero_g,
+                                };
+
+                                local_buf.push(contact);
+
+                                if !SAME_CELL {
+                                    fluid_fluid_contacts[fluid_j].contacts[particle_j]
+                                        .write()
+                                        .unwrap()
+                                        .push(contact.flip());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !local_buf.is_empty() {
+                    fluid_fluid_contacts[fluid_i].contacts[particle_i]
+                        .write()
+                        .unwrap()
+                        .extend_from_slice(local_buf);
                 }
             }
         }
@@ -404,7 +627,7 @@ pub fn compute_self_contacts(h: Real, fluid: &Fluid, contacts: &mut ParticlesCon
     contacts
         .contacts
         .iter_mut()
-        .for_each(|c| c.write().unwrap().clear());
+        .for_each(|c| c.get_mut().unwrap().clear());
 
     contacts
         .contacts
@@ -415,32 +638,127 @@ pub fn compute_self_contacts(h: Real, fluid: &Fluid, contacts: &mut ParticlesCon
         grid.insert(particle, i);
     }
 
+    let h2 = h * h;
     for (cell, curr_particles) in grid.cells() {
         let neighbors: Vec<_> = grid.neighbor_cells(cell, h).collect();
 
-        for particle_i in curr_particles {
+        for &particle_i in curr_particles {
+            let pi = fluid.positions[particle_i];
+            let dst = contacts.contacts[particle_i].get_mut().unwrap();
             for (_, nbh_particles) in &neighbors {
-                for particle_j in *nbh_particles {
-                    let pi = fluid.positions[*particle_i];
-                    let pj = fluid.positions[*particle_j];
+                for &particle_j in *nbh_particles {
+                    let pj = fluid.positions[particle_j];
 
-                    if (pi - pj).norm_squared() <= h * h {
-                        let contact = Contact {
+                    if (pi - pj).norm_squared() <= h2 {
+                        dst.push(Contact {
                             i_model: 0,
                             j_model: 0,
-                            i: *particle_i,
-                            j: *particle_j,
+                            i: particle_i,
+                            j: particle_j,
                             weight: na::zero::<Real>(),
                             gradient: Vector::zeros(),
-                        };
-
-                        contacts.contacts[*particle_i]
-                            .write()
-                            .unwrap()
-                            .push(contact);
+                        });
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::counters::Counters;
+    use crate::object::interaction_groups::{Group, InteractionGroups};
+
+    fn vec_x(x: Real) -> Vector<Real> {
+        let mut v = Vector::zeros();
+        v[0] = x;
+        v
+    }
+
+    #[test]
+    fn compute_contacts_same_and_neighbor_cells_and_groups() {
+        let h: Real = na::convert::<_, Real>(0.1);
+        let r: Real = na::convert::<_, Real>(0.025);
+        let density0: Real = na::convert::<_, Real>(1000.0);
+
+        // Fluid 0: two particles in cell 0 (x=0.01, x=0.06), one in cell 1 (x=0.12), one far (x=0.50).
+        let f0 = Fluid::new(
+            vec![
+                vec_x(na::convert(0.01)),
+                vec_x(na::convert(0.06)),
+                vec_x(na::convert(0.12)),
+                vec_x(na::convert(0.50)),
+            ],
+            r,
+            density0,
+            InteractionGroups::new(Group::GROUP_1, Group::GROUP_1),
+        );
+        // Fluid 1: non-interacting group, close to f0[0].
+        let f1 = Fluid::new(
+            vec![vec_x(na::convert(0.02))],
+            r,
+            density0,
+            InteractionGroups::new(Group::GROUP_2, Group::GROUP_2),
+        );
+        // Boundary 0: one in cell 0 (x=0.03), one in cell 1 (x=0.11).
+        let b0 = Boundary::new(
+            vec![vec_x(na::convert(0.03)), vec_x(na::convert(0.11))],
+            InteractionGroups::new(Group::GROUP_1, Group::GROUP_1),
+        );
+
+        let fluids = [f0, f1];
+        let boundaries = [b0];
+        let mut grid = HGrid::new(h);
+        insert_fluids_to_grid(&fluids, &mut grid);
+        insert_boundaries_to_grid(&boundaries, &mut grid);
+
+        let mut counters = Counters::new();
+        let mut ff = Vec::new();
+        let mut fb = Vec::new();
+        let mut bb = Vec::new();
+        compute_contacts(
+            &mut counters,
+            h,
+            &fluids,
+            &boundaries,
+            &mut ff,
+            &mut fb,
+            &mut bb,
+            &grid,
+        );
+
+        // f0[0] (0.01) contacts f0[0] and f0[1] (0.06), NOT f0[2] (0.12, d=0.11>0.1), NOT f1[0] (group).
+        assert_eq!(ff[0].particle_contacts(0).read().unwrap().len(), 2);
+        // f0[1] (0.06) contacts f0[0], f0[1], f0[2] (0.12, d=0.06<=0.1, cross-cell).
+        assert_eq!(ff[0].particle_contacts(1).read().unwrap().len(), 3);
+        // f0[2] (0.12) contacts f0[1] (symmetric flip!) and f0[2].
+        assert_eq!(ff[0].particle_contacts(2).read().unwrap().len(), 2);
+        // f0[3] (0.50) contacts only itself.
+        assert_eq!(ff[0].particle_contacts(3).read().unwrap().len(), 1);
+        // f1[0] contacts only itself (group filtered from f0 and b0).
+        assert_eq!(ff[1].particle_contacts(0).read().unwrap().len(), 1);
+        assert_eq!(fb[1].particle_contacts(0).read().unwrap().len(), 0);
+
+        // Fluid-boundary: f0[0] (0.01) sees b0[0] (0.03) and b0[1] (0.11, d=0.10<=0.1, cross-cell).
+        assert_eq!(fb[0].particle_contacts(0).read().unwrap().len(), 2);
+        // f0[1] (0.06) sees b0[0] (0.03) and b0[1] (0.11).
+        assert_eq!(fb[0].particle_contacts(1).read().unwrap().len(), 2);
+        // f0[2] (0.12) sees b0[0] (0.03, d=0.09<=0.1, cross-cell boundary->fluid) and b0[1] (0.11).
+        assert_eq!(fb[0].particle_contacts(2).read().unwrap().len(), 2);
+        assert_eq!(fb[0].particle_contacts(3).read().unwrap().len(), 0);
+
+        // Boundary-boundary: b0[0] (0.03) and b0[1] (0.11, d=0.08<=0.1) see each other symmetrically + self.
+        assert_eq!(bb[0].particle_contacts(0).read().unwrap().len(), 2);
+        assert_eq!(bb[0].particle_contacts(1).read().unwrap().len(), 2);
+
+        // Self-contacts on f0.
+        let mut sc = ParticlesContacts::new();
+        compute_self_contacts(h, &fluids[0], &mut sc);
+        assert_eq!(sc.particle_contacts(0).read().unwrap().len(), 2);
+        assert_eq!(sc.particle_contacts(1).read().unwrap().len(), 3);
+        assert_eq!(sc.particle_contacts(2).read().unwrap().len(), 2);
+        assert_eq!(sc.particle_contacts(3).read().unwrap().len(), 1);
     }
 }

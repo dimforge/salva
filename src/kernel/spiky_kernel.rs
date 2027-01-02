@@ -9,6 +9,7 @@ use na::RealField;
 pub struct SpikyKernel;
 
 impl Kernel for SpikyKernel {
+    #[inline]
     fn scalar_apply(r: Real, h: Real) -> Real {
         assert!(r >= na::zero::<Real>());
 
@@ -24,6 +25,7 @@ impl Kernel for SpikyKernel {
         }
     }
 
+    #[inline]
     fn scalar_apply_diff(r: Real, h: Real) -> Real {
         assert!(r >= na::zero::<Real>());
 
